@@ -3,8 +3,9 @@
 Used on a second machine (a laptop) so its usage shows up on the main tracker.
 Events are sent in batches with a bearer token; rows are marked `synced` only
 after the server accepts them, so an offline laptop catches up on reconnect.
-Only a whitelist of metadata keys leaves the machine, and project names can be
-replaced by a salted hash.
+Only a whitelist of metadata keys leaves the machine. Source ids and session
+ids leave as salted hashes, and project names can be replaced by one too.
+The token goes only to an https URL, and a redirect is never followed.
 
 Activity rows (replies, tool calls, scheduled runs) go the same way, in their
 own batches. They carry the tool name of a tool call, and no arguments or
@@ -14,14 +15,16 @@ results.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
+import secrets
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from collections.abc import Callable
 from typing import Any
 
-from tokentracker.collector.config import Settings
+from tokentracker.collector.config import Settings, remote_url_allowed, save_config
 from tokentracker.collector.database import UsageDatabase
 from tokentracker.collector.models import ActivityEvent, UsageEvent
 
@@ -40,6 +43,10 @@ BACKOFF_MAX = 600.0
 ACTIVITY_RETRY_SECONDS = 3600.0
 META_LAST_OK = "forward_last_ok"
 META_LAST_ERROR = "forward_last_error"
+# The highest event id when source ids were first hashed. A row up to it may be on the remote under its plain id.
+META_HASHED_IDS = "forward_hashed_ids_after_v1"
+# Hermes rows are the only rows that the collector upserts (service.py), so only they go again after a first send.
+UPSERT_SOURCE_PREFIX = "hermes:"
 
 
 def hashed_project(project: str | None, salt: str) -> str | None:
@@ -49,8 +56,25 @@ def hashed_project(project: str | None, salt: str) -> str | None:
     return f"proj-{digest[:10]}"
 
 
-def export_event(event: UsageEvent, settings: Settings) -> dict[str, Any]:
-    """The wire form of an event: pricing metadata only, project hashed when configured."""
+def hashed_id(value: str | None, salt: str) -> str | None:
+    """A salted hash of a source id or a session id: the remote can match equal ids, but cannot read them."""
+    if not value:
+        return value
+    return "h-" + hmac.new(salt.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+def model_label(model: str | None) -> str | None:
+    """A model id that is a file path (a local model server without a model name) loses its folders."""
+    if model and (model.startswith(("/", "~")) or "\\" in model):
+        return model.replace("\\", "/").rstrip("/").rpartition("/")[2] or model
+    return model
+
+
+def export_event(event: UsageEvent, settings: Settings, keep_source_id: bool = False) -> dict[str, Any]:
+    """The wire form of an event: pricing metadata only, ids hashed, project hashed when configured.
+
+    *keep_source_id* sends the plain source id of a row that the remote may already store under it.
+    """
     try:
         metadata = json.loads(event.metadata_json or "{}")
     except json.JSONDecodeError:
@@ -61,7 +85,12 @@ def export_event(event: UsageEvent, settings: Settings) -> dict[str, Any]:
     project = event.project
     if settings.project_labels == "hash":
         project = hashed_project(project, settings.project_salt)
+    salt = settings.project_salt
     data = asdict(event)
+    data["source_id"] = event.source_id if keep_source_id else hashed_id(event.source_id, salt)
+    data["thread_id"] = hashed_id(event.thread_id, salt)
+    data["conversation_id"] = hashed_id(event.conversation_id, salt)
+    data["model"] = model_label(event.model)
     data["timestamp"] = event.timestamp.isoformat()
     data["project"] = project
     data["host"] = settings.hostname
@@ -70,8 +99,11 @@ def export_event(event: UsageEvent, settings: Settings) -> dict[str, Any]:
 
 
 def export_activity(event: ActivityEvent, settings: Settings) -> dict[str, Any]:
-    """The wire form of an activity row, project hashed when configured."""
+    """The wire form of an activity row: ids hashed, project hashed when configured."""
     data = asdict(event)
+    data["source_id"] = hashed_id(event.source_id, settings.project_salt)
+    data["thread_id"] = hashed_id(event.thread_id, settings.project_salt)
+    data["model"] = model_label(event.model)
     data["timestamp"] = event.timestamp.isoformat()
     data["host"] = settings.hostname
     if settings.project_labels == "hash":
@@ -85,8 +117,13 @@ class RemoteTooOld(Exception):
 
 class Forwarder:
     def __init__(self, settings: Settings, database: UsageDatabase):
+        if settings.remote_url and settings.remote_token and not settings.project_salt:
+            # A link made with environment variables only: the hashes need a secret salt that never changes.
+            settings = replace(settings, project_salt=secrets.token_hex(16))
+            save_config(settings.data_dir, project_salt=settings.project_salt)
         self.settings = settings
         self.database = database
+        self._legacy_after: int | None = None  # see META_HASHED_IDS
         self._next_attempt = 0.0
         self._backoff = BACKOFF_START
         self._warned = False
@@ -110,9 +147,10 @@ class Forwarder:
         sent = 0
         drained = True
         database = self.database
-        queues = [("events", database.pending_forward, export_event, database.mark_forwarded)]
+        queues = [("events", database.pending_forward, self._export_event, database.mark_forwarded)]
         if time.monotonic() >= self._activity_after:
-            queues.append(("activity", database.pending_activity_forward, export_activity, database.mark_activity_forwarded))
+            export = lambda row_id, row: export_activity(row, self.settings)  # noqa: E731
+            queues.append(("activity", database.pending_activity_forward, export, database.mark_activity_forwarded))
         for queue in queues:
             try:
                 count, empty = self._drain(*queue)
@@ -148,7 +186,7 @@ class Forwarder:
             if not pending:
                 return sent, True
             payload = {"host": self.settings.hostname, "events": []}
-            payload[field] = [export(row, self.settings) for _, row in pending]
+            payload[field] = [export(row_id, row) for row_id, row in pending]
             reply = self._post(payload)
             if field != "events" and field not in reply:
                 raise RemoteTooOld
@@ -158,11 +196,24 @@ class Forwarder:
                 return sent, True
         return sent, False
 
+    def _export_event(self, row_id: int, event: UsageEvent) -> dict[str, Any]:
+        """Send a Hermes row from before the hashed ids under its plain id, so the remote updates its row."""
+        if self._legacy_after is None:
+            value = self.database.get_meta(META_HASHED_IDS)
+            if value is None:  # the first flush of this version: rows sent before keep their plain id
+                value = self.database.max_event_id() if self.database.get_meta(META_LAST_OK) else 0
+                self.database.set_meta(META_HASHED_IDS, value)
+            self._legacy_after = int(value)
+        keep = row_id <= self._legacy_after and event.source_id.startswith(UPSERT_SOURCE_PREFIX)
+        return export_event(event, self.settings, keep_source_id=keep)
+
     def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
         # Imported here: urllib.request loads ssl (about 2.6 MB), and most
         # collectors (the main machine) never forward.
         import urllib.request
 
+        if not remote_url_allowed(self.settings.remote_url or ""):
+            raise ValueError("the remote URL must use https")
         request = urllib.request.Request(
             f"{self.settings.remote_url}/api/events",
             data=json.dumps(payload).encode("utf-8"),
@@ -173,8 +224,19 @@ class Forwarder:
                 "User-Agent": "tokentracker-forwarder",
             },
         )
-        with urllib.request.urlopen(request, timeout=20) as response:
-            if response.status != 200:
+        with _open(request, timeout=20) as response:
+            if not 200 <= response.status < 300:
                 raise ValueError(f"HTTP {response.status}")
             reply = json.loads(response.read() or b"{}")  # a JSONDecodeError is a ValueError: retried
         return reply if isinstance(reply, dict) else {}
+
+
+def _open(request, timeout: float):
+    """Send *request*. A redirect raises HTTPError: urllib would send the token to the new host."""
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    return urllib.request.build_opener(NoRedirect).open(request, timeout=timeout)

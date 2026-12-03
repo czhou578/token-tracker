@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import getpass
 import os
 import plistlib
 import secrets
@@ -17,7 +18,7 @@ from pathlib import Path
 
 import typer
 
-from tokentracker.collector.config import Settings, get_settings, save_config
+from tokentracker.collector.config import Settings, get_settings, load_config, remote_url_allowed, save_config, write_private
 from tokentracker.collector.database import UsageDatabase
 from tokentracker.collector.forwarder import META_LAST_ERROR, META_LAST_OK
 from tokentracker.collector.pricing import PRICING_SOURCE_DATE, Pricing
@@ -399,8 +400,10 @@ def status() -> None:
         if last_error and (not last_ok or last_error["at"] > last_ok["at"]):
             detail += f", last error {_ago(last_error['at'])}: {last_error['error']}"
         typer.echo(f"Remote:      {settings.remote_url} ({detail})")
+    elif os.environ.get("TOKEN_TRACKER_REMOTE_URL") or load_config(settings.data_dir).get("remote_url"):
+        typer.echo("Remote:      refused: the URL must use https (run `tracker link` again)")
     else:
-        typer.echo("Remote:      not linked (run `tracker link <url> --token <token>` on a second machine)")
+        typer.echo("Remote:      not linked (run `tracker link <url> --token -` on a second machine)")
 
     hosts = database.hosts()
     if len(hosts) > 1:
@@ -442,27 +445,46 @@ def ingest_token(rotate: bool = typer.Option(False, "--rotate", help="Replace an
     else:
         token = secrets.token_urlsafe(32)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(token + "\n", encoding="utf-8")
-        try:
-            path.chmod(0o600)
-        except OSError:
-            pass
+        write_private(path, token + "\n")
         typer.echo(f"Wrote ingest token to {path}:")
     typer.echo(f"  {token}")
-    typer.echo("On the other machine run:")
-    typer.echo(f"  tracker link https://<this-machine>/ --token {token}")
+    typer.echo("On the other machine, run this command, then paste the token and press Enter:")
+    typer.echo("  tracker link https://<this-machine> --token -")
 
 
 @app.command()
 def link(
     url: str = typer.Argument(..., help="Base URL of the main tracker, e.g. https://spark.tailxxxx.ts.net"),
-    token: str = typer.Option(..., "--token", help="Ingest token from `tracker ingest-token` on the main tracker."),
+    token: str | None = typer.Option(
+        None, "--token", help="Ingest token from `tracker ingest-token` on the main tracker, or - to read it from stdin."
+    ),
+    token_file: Path | None = typer.Option(None, "--token-file", help="A file that holds the ingest token."),
     project_labels: str = typer.Option("hash", "--project-labels", help="'hash' (default) or 'clear' project names."),
     host_label: str | None = typer.Option(None, "--host-label", help="Name shown for this machine (default: hostname)."),
 ) -> None:
     """Forward this machine's usage to a main tracker. Settings are saved in config.json."""
     if project_labels not in ("hash", "clear"):
         typer.echo("--project-labels must be 'hash' or 'clear'")
+        raise typer.Exit(1)
+    if not remote_url_allowed(url):
+        typer.echo("The URL must start with https:// (http:// only to this machine), so the token is never sent in clear text.")
+        raise typer.Exit(1)
+    if (token is None) == (token_file is None):
+        typer.echo("Give the token with --token-file PATH, or with --token - and paste it.")
+        raise typer.Exit(1)
+    if token_file is not None:
+        try:
+            token = token_file.read_text(encoding="utf-8")
+        except (OSError, ValueError) as error:
+            typer.echo(f"Cannot read {token_file}: {error}")
+            raise typer.Exit(1) from None
+    elif token == "-":
+        token = getpass.getpass("Ingest token: ") if sys.stdin.isatty() else sys.stdin.readline()
+    else:
+        typer.echo("Warning: --token VALUE puts the token in the shell history. Use --token-file or --token - next time.", err=True)
+    token = token.strip()
+    if not token:
+        typer.echo("The token is empty.")
         raise typer.Exit(1)
     settings = get_settings()
     path = save_config(

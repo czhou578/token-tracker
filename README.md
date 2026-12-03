@@ -243,11 +243,32 @@ The endpoint stops reading a body at 8 MB and answers 413.
 
 Every event carries the name of the machine it came from, and the dashboard gets a machine selector when
 more than one is present. A second machine (for example a work laptop) runs the same collector and pushes
-its events to the main tracker over HTTPS. Only token counts, model names, timestamps, a salted hash of
-each project name, and the activity rows leave the machine; paths and titles never do. An activity row is one
-reply, tool call, or scheduled run. A tool call carries the name of the tool (for example `Bash`, or the name of
-an MCP tool, which holds the name of its server). It carries no arguments and no results. The laptop keeps its own copy and catches up
-after being offline.
+its events to the main tracker over HTTPS. The laptop keeps its own copy and catches up after being offline.
+
+### What leaves the second machine
+
+Each usage event sends these fields:
+
+- `source_id`, `thread_id` and `conversation_id`, as salted hashes (`h-` and 32 hex digits). The main tracker can
+  match equal ids, but it cannot read the transcript path or the session id.
+- `project`, as a salted hash (`proj-` and 10 hex digits). With `--project-labels clear`, the real project name
+  goes. For Claude Code, that name is the transcript folder, which holds the project path (for example
+  `-home-alice-Projects-app`).
+- `model` and `provider`. A model id that is a file path (a local model server without a model name) loses its
+  folders.
+- The token counts, `latency_ms`, `cost_usd`, the timestamp, and `host` (the machine name or `--host-label`).
+- From the metadata, only the fields for pricing and dedupe: `message_id`, `cache_write_1h_tokens`, `speed`,
+  `inference_geo`, `web_search_requests`, `reported_cost_usd`, `cost_source`, and `ended_at`.
+
+An activity row is one reply, tool call, or scheduled run. It sends its kind, timestamp, provider, and model, a
+hashed `source_id` and `thread_id`, and the project as above. A tool call also sends the name of the tool (for
+example `Bash`, or the name of an MCP tool, which holds the name of its server). It sends no arguments and no
+results. No path, title, or working folder leaves the machine.
+
+The salt is in `~/.tokentracker/config.json`. `tracker unlink` keeps it, so a new `link` sends the same hashes,
+and the main tracker stores each row once. Rows that an older version sent stay on the main tracker under their
+plain ids, and the forwarder does not send them again. The exception is a Hermes session that grows: it keeps its
+plain id, so it also counts once.
 
 ### On the main tracker
 
@@ -306,14 +327,21 @@ tapping it re-fetches at once.
 git clone <this repo> ~/Projects/token-tracker
 cd ~/Projects/token-tracker
 uv tool install .
-tracker link https://<machine>.<tailnet>.ts.net --token <token from ingest-token> --host-label work-laptop
+tracker link https://<machine>.<tailnet>.ts.net --token - --host-label work-laptop   # paste the token, then Enter
 tracker install-service
 tracker status
 ```
 
-`link` saves the remote URL, the token, and a random salt for project hashing in `~/.tokentracker/config.json`
-(mode 600). Pass `--project-labels clear` to send real project names. `tracker status` shows the pending
-count and the last successful push; `tracker unlink` stops forwarding.
+`link` saves the remote URL, the token, and a random salt for the hashes in `~/.tokentracker/config.json`
+(mode 600 from the first byte). `--token -` reads the token from stdin, and `--token-file PATH` reads it from a
+file. `--token VALUE` still works, but the shell history keeps the token, so the command prints a warning. Pass
+`--project-labels clear` to send real project names. `tracker status` shows the pending count and the last
+successful push; `tracker unlink` stops forwarding.
+
+The URL must use `https://`. `link` refuses `http://` (except to this machine, for tests), and the collector
+ignores such a URL in `config.json`. The forwarder does not follow a redirect, because a redirect would send the
+token to another host. After a redirect or an error answer, the rows stay pending, and `tracker status` shows the
+error.
 
 When you update both machines, update the main tracker first. A main tracker from before the activity counts
 stores the usage events and does not confirm the activity rows. The second machine then keeps its activity rows
