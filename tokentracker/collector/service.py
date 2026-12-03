@@ -92,29 +92,43 @@ class Collector:
         self._pricing_signature = file_signature(self.pricing_file) if self.pricing_file else None
         # Set when this poll parsed a source or repriced, so the freed memory is released.
         self._parsed = False
+        self._failing: set[str] = set()  # sources whose last read failed, so each failure is logged once
 
     def scan_once(self) -> int:
-        self._refresh_pricing()
-        prepare = self._prepare
-        inserted = self._scan_claude()
-        inserted += self._scan_gateway()  # after the transcripts, so this poll's main turns are already stored
+        guarded, prepare = self._guarded, self._prepare
+        guarded("pricing", self._refresh_pricing)
+        inserted = guarded("claude", self._scan_claude)
+        inserted += guarded("gateway", self._scan_gateway)  # after the transcripts: this poll's main turns are stored
         if self._changed(self._sources, self.cline_db):
-            inserted += self.database.insert_events(prepare(parse_cline_sqlite(self.cline_db)))
+            inserted += guarded("cline", lambda: self.database.insert_events(prepare(parse_cline_sqlite(self.cline_db))))
         if self._changed(self._sources, self.cline_task_history):
-            inserted += self.database.insert_events(prepare(parse_cline_task_history(self.cline_task_history)))
+            history = self.cline_task_history
+            inserted += guarded("cline", lambda: self.database.insert_events(prepare(parse_cline_task_history(history))))
         if self._changed(self._sources, self.hermes_db):
             # Hermes rows are per-session aggregates that grow while the session
             # is open, so refresh existing rows instead of ignoring them.
-            inserted += self.database.upsert_events(prepare(parse_hermes_state_db(self.hermes_db)))
-            self._scan_hermes_activity()
+            inserted += guarded("hermes", lambda: self.database.upsert_events(prepare(parse_hermes_state_db(self.hermes_db))))
+            guarded("hermes activity", self._scan_hermes_activity)
         if inserted or self._new_activity:
             self._new_activity = 0
             self.forwarder.notify()
-        self.forwarder.flush()
+        guarded("forwarder", self.forwarder.flush)
         if self._parsed:
             self._parsed = False
             release_memory()
         return inserted
+
+    def _guarded(self, source: str, read) -> int:
+        """Run the read of one source and return its count. An error stops only this source, and it is logged once."""
+        try:
+            count = read() or 0
+        except Exception:  # noqa: BLE001 - one source must not stop the others or the forwarder
+            if source not in self._failing:
+                self._failing.add(source)
+                log.exception("reading %s failed; the other sources go on", source)
+            return 0
+        self._failing.discard(source)
+        return count
 
     def _prepare(self, events):
         """Price each event and stamp it with this machine's name."""
@@ -167,18 +181,21 @@ class Collector:
             if not transcript.changed(stat):
                 continue
             self._parsed = True
-            try:
-                events = transcript.read(stat)
-                if events:
-                    inserted += self.database.insert_events(self._prepare(events))
-                if transcript.activity:
-                    self._new_activity += self.database.insert_activity(transcript.activity)
-                    transcript.activity = []
-            except Exception:
-                transcript.reset()  # read it from the top next time, so nothing is skipped
-                raise
+            inserted += self._guarded(str(path), lambda: self._store_transcript(transcript, stat))
         for stale in [path for path in self._transcripts if path not in present]:
             del self._transcripts[stale]
+        return inserted
+
+    def _store_transcript(self, transcript: ClaudeTranscript, stat) -> int:
+        try:
+            events = transcript.read(stat)
+            inserted = self.database.insert_events(self._prepare(events)) if events else 0
+            if transcript.activity:
+                self._new_activity += self.database.insert_activity(transcript.activity)
+                transcript.activity = []
+        except Exception:
+            transcript.reset()  # read it from the top next time, so nothing is skipped
+            raise
         return inserted
 
     def _scan_hermes_activity(self) -> None:

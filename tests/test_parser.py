@@ -5,6 +5,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from tokentracker.collector.parser import (
     ClaudeTranscript,
     GatewayLog,
@@ -595,3 +597,41 @@ def test_parse_hermes_activity_needs_the_messages_table(tmp_path) -> None:
     sqlite3.connect(path).execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT)").connection.close()
     assert parse_hermes_activity(path, after=7) == ([], 0)
     assert parse_hermes_activity(tmp_path / "missing.db", after=7) == ([], 0)
+
+
+def test_foreign_databases_are_read_only_and_one_bad_cline_row_is_skipped(tmp_path):
+    from tokentracker.collector.parser import _open_foreign_db, parse_cline_sqlite
+
+    db = tmp_path / "cline.db"
+    connection = sqlite3.connect(db)
+    connection.execute("CREATE TABLE cline_messages (id INTEGER PRIMARY KEY, message TEXT, timestamp TEXT)")
+    good = {"message": {"usage": {"input_tokens": 7}}, "model": "m"}
+    rows = [(1, "{not json", None), (2, '{"usage": {"input_tokens": NaN}}', None), (3, json.dumps(good), "2026-10-31T10:00:00Z")]
+    connection.executemany("INSERT INTO cline_messages VALUES (?, ?, ?)", rows)
+    connection.commit()
+    connection.close()
+
+    assert [event.prompt_tokens for event in parse_cline_sqlite(db)] == [7]
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        _open_foreign_db(db).execute("DELETE FROM cline_messages")
+
+
+def test_a_hostile_view_in_a_hermes_database_cannot_hang_the_parser(tmp_path, monkeypatch):
+    import threading
+
+    import tokentracker.collector.parser as parser
+
+    db = tmp_path / "state.db"
+    connection = sqlite3.connect(db)
+    connection.execute(
+        "CREATE VIEW sessions AS WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r) "
+        "SELECT i AS id, 'm' AS model, 1 AS started_at, 1 AS input_tokens, 1 AS output_tokens FROM r WHERE i < 0"
+    )
+    connection.commit()
+    connection.close()
+    monkeypatch.setattr(parser, "FOREIGN_DB_SECONDS", 0.5)
+    result = []
+    worker = threading.Thread(target=lambda: result.append(list(parser.parse_hermes_state_db(db))), daemon=True)
+    worker.start()
+    worker.join(10)
+    assert not worker.is_alive() and result == [[]]

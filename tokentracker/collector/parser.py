@@ -3,8 +3,10 @@ from __future__ import annotations
 import glob
 import hashlib
 import json
+import math
 import os
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
@@ -20,6 +22,28 @@ TOKEN_KEYS = {
     "cache_write_tokens": "cache_creation_input_tokens",
     "reasoning_tokens": "reasoning_tokens",
 }
+
+
+# The longest time that one read of the SQLite database of another tool may take.
+FOREIGN_DB_SECONDS = 10.0
+
+
+def _refuse_constant(name: str) -> float:
+    raise ValueError(f"{name} is not a token count")
+
+
+def _loads(text: str | bytes) -> object:
+    """Parse JSON text and refuse NaN and Infinity, which no usage field holds."""
+    return json.loads(text, parse_constant=_refuse_constant)
+
+
+def _open_foreign_db(path: Path) -> sqlite3.Connection:
+    """Open the database of another tool read-only, and stop a read that takes longer than FOREIGN_DB_SECONDS."""
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    deadline = time.monotonic() + FOREIGN_DB_SECONDS
+    connection.set_progress_handler(lambda: time.monotonic() > deadline, 10_000)  # True stops the query
+    return connection
 
 
 def parse_claude_jsonl(path: Path, root: Path | None = None) -> list[UsageEvent]:
@@ -82,7 +106,10 @@ class ClaudeTranscript:
             line_no = self._line_no
             for raw in handle:
                 line_no += 1
-                event = self._parse(raw, line_no)
+                try:
+                    event = self._parse(raw, line_no)
+                except Exception:  # noqa: BLE001 - one bad line must not stop the file
+                    event = None
                 if event is not None:
                     events.append(event)
                 if not raw.endswith(b"\n"):
@@ -97,8 +124,8 @@ class ClaudeTranscript:
         if not line.strip():
             return None
         try:
-            payload = json.loads(line)
-        except json.JSONDecodeError:
+            payload = _loads(line)
+        except (ValueError, RecursionError):  # also a too deep or a too long number
             return None
         if not isinstance(payload, dict):
             return None
@@ -288,7 +315,10 @@ class GatewayLog:
         events: list[tuple[int, UsageEvent]] = []
         start = self.offset
         for raw in data[:end].splitlines(keepends=True):
-            event = _gateway_line(raw)
+            try:
+                event = _gateway_line(raw)
+            except Exception:  # noqa: BLE001 - one bad line must not stop the log
+                event = None
             if event is not None:
                 events.append((start, event))
             start += len(raw)
@@ -298,8 +328,8 @@ class GatewayLog:
 
 def _gateway_line(raw: bytes) -> UsageEvent | None:
     try:
-        payload = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+        payload = _loads(raw)
+    except (ValueError, RecursionError):
         return None
     return parse_gateway_record(payload) if isinstance(payload, dict) else None
 
@@ -351,8 +381,7 @@ CLINE_TOKEN_ALIASES = {
 
 def parse_cline_sqlite(path: Path) -> Iterable[UsageEvent]:
     """Yield UsageEvent records from Cline's SQLite message database."""
-    connection = sqlite3.connect(str(path))
-    connection.row_factory = sqlite3.Row
+    connection = _open_foreign_db(path)
     try:
         table_names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "cline_messages" not in table_names:
@@ -367,13 +396,16 @@ def parse_cline_sqlite(path: Path) -> Iterable[UsageEvent]:
     timestamp_col = "timestamp" if "timestamp" in columns else None
 
     for row in rows:
-        raw = row[message_col]
-        payload = json.loads(raw) if isinstance(raw, str) else raw
-        if not isinstance(payload, dict):
+        try:
+            raw = row[message_col]
+            payload = _loads(raw) if isinstance(raw, str) else raw
+            if not isinstance(payload, dict):
+                continue
+            source_id = f"{path.resolve()}:{row[id_col]}"
+            timestamp = row[timestamp_col] if timestamp_col else None
+            event = parse_cline_record(payload, source_id, timestamp)
+        except Exception:  # noqa: BLE001 - one bad row must not stop the others
             continue
-        source_id = f"{path.resolve()}:{row[id_col]}"
-        timestamp = row[timestamp_col] if timestamp_col else None
-        event = parse_cline_record(payload, source_id, timestamp)
         if event is not None:
             yield event
 
@@ -435,8 +467,8 @@ def parse_cline_task_history(path: Path) -> Iterable[UsageEvent]:
     """
     try:
         with path.open("r", encoding="utf-8", errors="ignore") as handle:
-            records = json.load(handle)
-    except (json.JSONDecodeError, OSError):
+            records = _loads(handle.read())
+    except (ValueError, RecursionError, OSError):
         return
     if not isinstance(records, list):
         return
@@ -505,8 +537,7 @@ def parse_hermes_state_db(path: Path) -> Iterable[UsageEvent]:
     """
     if not path.is_file():
         return
-    connection = sqlite3.connect(str(path))
-    connection.row_factory = sqlite3.Row
+    connection = _open_foreign_db(path)
     try:
         available = {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}
         if not HERMES_REQUIRED_COLUMNS <= available:
@@ -519,7 +550,10 @@ def parse_hermes_state_db(path: Path) -> Iterable[UsageEvent]:
         connection.close()
 
     for row in rows:
-        event = _hermes_record(row)
+        try:
+            event = _hermes_record(row)
+        except Exception:  # noqa: BLE001 - one bad row must not stop the others
+            continue
         if event is not None:
             yield event
 
@@ -615,8 +649,10 @@ def parse_hermes_activity(path: Path, after: int = 0) -> tuple[list[ActivityEven
     events: list[ActivityEvent] = []
     newest = after
     runs: set[str] = set()
-    connection = sqlite3.connect(str(path))
-    connection.row_factory = sqlite3.Row
+    try:
+        connection = _open_foreign_db(path)
+    except sqlite3.Error:
+        return [], after
     try:
         messages = {row[1] for row in connection.execute("PRAGMA table_info(messages)")}
         sessions = {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}
@@ -693,15 +729,16 @@ def _first_int(container: dict, keys: tuple[str, ...]) -> int:
 def _int(value: object) -> int:
     try:
         return int(value or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: an infinite float
         return 0
 
 
 def _float(value: object) -> float:
     try:
-        return float(value or 0)
-    except (TypeError, ValueError):
+        number = float(value or 0)
+    except (TypeError, ValueError, OverflowError):
         return 0.0
+    return number if math.isfinite(number) else 0.0
 
 
 def _first_string(payload: dict | None, *keys: str) -> str | None:
@@ -742,7 +779,10 @@ def _project_from_cwd(cwd: object) -> str | None:
     """Derive a project label from a Cline `cwdOnTaskInitialization` path."""
     if not isinstance(cwd, str) or not cwd:
         return None
-    parts = Path(cwd).expanduser().parts
+    try:
+        parts = Path(cwd).expanduser().parts
+    except (RuntimeError, ValueError):  # "~name" of an unknown user, or a NUL character
+        parts = Path(cwd).parts
     if not parts:
         return None
     # Prefer the last meaningful component (the project folder name).

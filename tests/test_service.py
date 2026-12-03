@@ -381,3 +381,43 @@ def test_collector_tells_the_forwarder_about_activity_without_new_usage(isolated
     _bump_mtime(transcript)
     assert collector.scan_once() == 0
     assert len(told) == 2 and collector.database.highlights()["tool_calls"] == 4
+
+
+@pytest.mark.parametrize("bad", [
+    '{"x": ' + "[" * 12000 + "]" * 12000 + "}",  # RecursionError
+    '{"type": "assistant", "x": 1' + "0" * 5000 + "}",  # ValueError: too many digits
+    '{"sessionId": "s1", "message": {"id": "m", "usage": {"input_tokens": Infinity}}}',  # a NaN or Infinity constant
+    '{"sessionId": "s1", "message": {"id": "m", "usage": {"input_tokens": 1e999}}}',  # OverflowError in int()
+])
+def test_one_bad_line_does_not_stop_collection(isolated, bad):
+    a, z = isolated / "claude" / "-proj-a", isolated / "claude" / "-proj-z"
+    a.mkdir(), z.mkdir()
+    (a / "bad.jsonl").write_text(bad + "\n" + _claude_line("m1", 10))
+    (z / "good.jsonl").write_text(_claude_line("m2", 20))
+    log = _gateway_log(isolated)
+    gateway_bad = '{"ts": "2026-10-31T09:00:00Z", "id": "gw0", "usage": {"input_tokens": Infinity}}'
+    log.write_text(bad + "\n" + gateway_bad + "\n" + _gateway_line("gw1", "2026-10-31T09:00:00Z", 3))
+    collector = Collector()
+    for _ in range(2):
+        collector.scan_once()
+    rows = collector.database.stats()["requests"]
+    assert rows == 3 and collector.gateway.offset == log.stat().st_size
+
+
+def test_one_failing_source_does_not_stop_the_others_or_the_forwarder(isolated, monkeypatch, caplog):
+    def broken(path):
+        raise sqlite3.DatabaseError("file is not a database")
+
+    _hermes_db(isolated / "state.db").close()
+    monkeypatch.setattr(service, "parse_hermes_state_db", broken)
+    (isolated / "claude" / "proj").mkdir()
+    (isolated / "claude" / "proj" / "a.jsonl").write_text(_claude_line("m1", 10))
+    collector = Collector()
+    flushes = []
+    monkeypatch.setattr(collector.forwarder, "flush", lambda: flushes.append(1) or 0)
+
+    assert collector.scan_once() == 1
+    (isolated / "state.db").write_bytes((isolated / "state.db").read_bytes() + b"\0")  # changed: read again
+    collector.scan_once()
+    assert len(flushes) == 2
+    assert [r.getMessage() for r in caplog.records].count("reading hermes failed; the other sources go on") == 1

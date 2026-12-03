@@ -5,6 +5,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7  # a new release waits a week, so a bad release is often pulled first
     groups:
       python-deps:
         patterns: ["*"]
@@ -13,6 +15,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7  # a new release waits a week, so a bad release is often pulled first
     groups:
       github-actions:
         patterns: ["*"]
