@@ -1,5 +1,6 @@
 import plistlib
 import subprocess
+import sys
 
 import pytest
 import typer
@@ -43,10 +44,15 @@ def launchd(monkeypatch, tmp_path):
     return calls
 
 
-def test_unit_file_uses_installed_python_and_newlines(monkeypatch):
+SAFE_PATH = ["-P"] if sys.version_info >= (3, 11) else []
+
+
+def test_unit_file_uses_installed_python_and_newlines(monkeypatch, tmp_path):
     monkeypatch.setattr(cli.sys, "executable", "/tmp/venv/bin/python")
-    unit = cli._unit_file()
-    assert "ExecStart=/tmp/venv/bin/python -m tokentracker.collector.service" in unit
+    unit = cli._unit_file(data_dir=tmp_path / "data%dir")
+    assert f"ExecStart={' '.join(['/tmp/venv/bin/python', *SAFE_PATH])} -m tokentracker.collector.service" in unit
+    assert f"WorkingDirectory=-{tmp_path}/data%%dir\n" in unit and "UMask=0077\n" in unit
+    assert "Environment=PYTHONUNBUFFERED=1" in unit and " -I " not in unit
     assert "[Unit]" in unit and "[Service]" in unit and "[Install]" in unit
     assert "WantedBy=default.target" in unit
     assert chr(10) in unit
@@ -126,7 +132,8 @@ def test_install_service_launchd_writes_plist_and_bootstraps(launchd, tmp_path, 
     assert plist_path.exists()
     plist = plistlib.loads(plist_path.read_bytes())
     assert plist["Label"] == "com.tokentracker.collector"
-    assert plist["ProgramArguments"] == ["/opt/tools/bin/python", "-m", "tokentracker.collector.service"]
+    assert plist["ProgramArguments"] == ["/opt/tools/bin/python", *SAFE_PATH, "-m", "tokentracker.collector.service"]
+    assert plist["WorkingDirectory"] == str(tmp_path / "home") and plist["Umask"] == 0o077
     assert plist["RunAtLoad"] is True and plist["KeepAlive"] is True
     assert plist["StandardOutPath"] == str(tmp_path / "home" / "collector.log")
     dashboard_plist = tmp_path / "LaunchAgents" / "com.tokentracker.dashboard.plist"
@@ -223,3 +230,19 @@ def test_link_and_unlink_write_config(monkeypatch, tmp_path):
     settings = get_settings()
     assert settings.remote_url is None and settings.remote_token is None
     assert settings.hostname == "work-laptop"  # label and salt survive an unlink
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="-P is new in Python 3.11")
+def test_the_service_command_does_not_import_a_module_from_the_working_folder(tmp_path):
+    (tmp_path / "typer.py").write_text("raise SystemExit('planted module ran')\n")
+    command = [sys.executable, "-m", "tokentracker.cli.cli", "--help"]
+    assert "planted module ran" in subprocess.run(command, cwd=tmp_path, capture_output=True, text=True).stderr
+    result = subprocess.run([*cli._python_command("tokentracker.cli.cli"), "--help"], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0 and "planted" not in result.stderr
+
+
+def test_install_service_creates_the_data_folder(systemd, tmp_path):
+    cli.install_service()
+    assert (tmp_path / "home").is_dir()
+    unit = (tmp_path / "config" / "systemd" / "user" / "tokentracker.service").read_text()
+    assert f"WorkingDirectory=-{tmp_path / 'home'}" in unit

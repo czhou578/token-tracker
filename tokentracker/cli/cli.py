@@ -78,7 +78,8 @@ def _ensure_server(url: str, settings: Settings | None = None) -> None:
     log_file = settings.data_dir / "server.log"
     with log_file.open("ab") as log:
         subprocess.Popen(
-            [sys.executable, "-m", DASHBOARD.module],
+            _python_command(DASHBOARD.module),
+            cwd=settings.data_dir,
             stdout=log,
             stderr=log,
             start_new_session=True,
@@ -145,6 +146,14 @@ def _warn_if_fragile_interpreter() -> None:
         )
 
 
+def _python_command(module: str) -> list[str]:
+    """Run *module* with this interpreter. -P (Python 3.11+) keeps the working folder off sys.path.
+
+    Not -I: it also implies -E, which drops PYTHONUNBUFFERED from the unit.
+    """
+    return [sys.executable, *(["-P"] if sys.version_info >= (3, 11) else []), "-m", module]
+
+
 def _unsupported() -> None:
     typer.echo(
         "Background service install supports Linux (systemd) and macOS (launchd).\n"
@@ -162,8 +171,8 @@ def _systemd_user_dir() -> Path:
     return base / "systemd" / "user"
 
 
-def _unit_file(service: Service = COLLECTOR) -> str:
-    python = shlex.quote(sys.executable)
+def _unit_file(service: Service = COLLECTOR, data_dir: Path | None = None) -> str:
+    data_dir = data_dir or get_settings().data_dir
     return (
         "[Unit]\n"
         f"Description={service.description}\n"
@@ -171,7 +180,10 @@ def _unit_file(service: Service = COLLECTOR) -> str:
         "\n"
         "[Service]\n"
         "Type=simple\n"
-        f"ExecStart={python} -m {service.module}\n"
+        f"ExecStart={shlex.join(_python_command(service.module))}\n"
+        # Not the home folder, so no module there is imported. "-": a missing folder does not stop the service.
+        f"WorkingDirectory=-{str(data_dir).replace('%', '%%')}\n"
+        "UMask=0077\n"
         "Restart=on-failure\n"
         "RestartSec=5\n"
         "Environment=PYTHONUNBUFFERED=1\n"
@@ -193,9 +205,11 @@ def _install_systemd() -> None:
     systemctl = _find_systemctl()
     unit_dir = _systemd_user_dir()
     unit_dir.mkdir(parents=True, exist_ok=True)
+    data_dir = get_settings().data_dir
+    data_dir.mkdir(parents=True, exist_ok=True)
     for service in SERVICES:
         unit_path = unit_dir / service.unit
-        unit_path.write_text(_unit_file(service))
+        unit_path.write_text(_unit_file(service, data_dir))
         typer.echo(f"Wrote {unit_path}")
     _systemctl(systemctl, ["daemon-reload"])
     for service in SERVICES:
@@ -257,7 +271,9 @@ def _plist_bytes(log_path: Path, service: Service = COLLECTOR) -> bytes:
     return plistlib.dumps(
         {
             "Label": service.label,
-            "ProgramArguments": [sys.executable, "-m", service.module],
+            "ProgramArguments": _python_command(service.module),
+            "WorkingDirectory": str(log_path.parent),  # the data folder
+            "Umask": 0o077,
             "RunAtLoad": True,
             "KeepAlive": True,
             "EnvironmentVariables": {"PYTHONUNBUFFERED": "1"},

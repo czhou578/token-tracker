@@ -19,17 +19,21 @@ folder, so the background service keeps running when you delete or recreate the 
 ```bash
 git clone <this repo> ~/Projects/token-tracker
 cd ~/Projects/token-tracker
-uv tool install .
+uv export --frozen --no-emit-project --no-dev -o /tmp/tokentracker-constraints.txt
+uv tool install . -c /tmp/tokentracker-constraints.txt
 tracker install-service
 tracker status
 ```
 
+The constraints file pins each dependency to its version in `uv.lock`, so the tool gets the versions that CI
+tested. Without `-c`, `uv tool install .` takes the newest versions that `pyproject.toml` allows.
 `pipx install .` works the same way if you do not use `uv`.
 
 After you change the code, refresh the tool environment and restart the service:
 
 ```bash
-uv tool install --reinstall .
+uv export --frozen --no-emit-project --no-dev -o /tmp/tokentracker-constraints.txt
+uv tool install --reinstall . -c /tmp/tokentracker-constraints.txt
 tracker install-service
 ```
 
@@ -40,6 +44,10 @@ uv sync --extra dev
 uv run pytest
 uv run tracker
 ```
+
+Dependabot opens one update PR each week for the Python packages and one for the GitHub Actions. A new release
+waits 7 days first. A patch or minor update of the Python packages merges by itself after CI passes. A major
+update and each GitHub Actions update wait for a review. The workflows pin each action to a full commit SHA.
 
 `uv sync` creates `.venv` inside the project. Do not run `tracker install-service` from this
 environment: the service would point at `.venv`, and the next `rm -rf .venv` would stop it. The
@@ -199,7 +207,14 @@ Two services are installed: the collector and the dashboard API (`tokentracker-d
 - **macOS (launchd):** writes the plists to `~/Library/LaunchAgents/` and loads them with `launchctl bootstrap`. The agents start at login and restart if they exit. Logs are `~/.tokentracker/collector.log` and `dashboard.log`.
 - **Windows:** not supported. The command prints the exact `python -m tokentracker.collector.service` line to schedule at logon with Task Scheduler.
 
-The service runs `python -m tokentracker.collector.service`, which polls every `TOKEN_TRACKER_POLL_SECONDS` (default 2 s). Each poll re-parses only the files whose size or modification time changed, so an idle poll costs a directory walk and nothing else. On the first poll after a start it reads every transcript once.
+The service runs `python -P -m tokentracker.collector.service` (`-P` on Python 3.11 and later), which polls every `TOKEN_TRACKER_POLL_SECONDS` (default 2 s). Each poll re-parses only the files whose size or modification time changed, so an idle poll costs a directory walk and nothing else. On the first poll after a start it reads every transcript once.
+
+The services start in the data folder (`~/.tokentracker`) with `UMask=0077`, and `-P` keeps the working folder
+off the module path. Thus no Python file in the home folder can run in the service.
+
+The collector skips a line or a row that does not parse, for example a NaN, an Infinity, or a deep nesting. An
+error in one source stops only that source: the collector logs it once, and the other sources and the forwarder
+go on. The collector opens the databases of Cline and Hermes read-only, and it stops a read after 10 seconds.
 
 The unit records the absolute path of the Python interpreter that ran `tracker install-service`. If that interpreter disappears, the service fails on every start. Check it with:
 
