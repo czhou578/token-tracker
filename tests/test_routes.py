@@ -11,6 +11,7 @@ def test_authorized_requires_matching_bearer_token() -> None:
     assert not authorized("Basic abc", "abc")
     assert not authorized(None, "abc")
     assert not authorized("", "abc")
+    assert not authorized("Bearer \u00e9t\u00e9", "abc")  # non-ASCII: no TypeError
 
 
 def test_load_ingest_token_prefers_env_then_file(monkeypatch, tmp_path) -> None:
@@ -33,6 +34,7 @@ from fastapi.testclient import TestClient
 @pytest.fixture
 def client(monkeypatch, tmp_path):
     monkeypatch.setenv("TOKEN_TRACKER_HOME", str(tmp_path))
+    monkeypatch.setenv("TOKEN_TRACKER_HOSTNAME", "main-box")
     monkeypatch.delenv("TOKEN_TRACKER_INGEST_TOKEN", raising=False)
     from tokentracker.api.main import create_app
 
@@ -206,3 +208,104 @@ def test_the_forwarder_and_the_ingest_endpoint_agree_on_the_wire_form(client, tm
     assert forwarder.flush() == 3 and sender.pending_forward_count() == 0
     counts = http.get("/api/highlights", params={"host": "laptop"}).json()
     assert (counts["chats"], counts["tool_calls"], counts["tools_used"], counts["scheduled_runs"]) == (1, 1, 1, 1)
+
+
+AUTH = {"Authorization": "Bearer secret"}
+
+
+@pytest.mark.parametrize("change", [
+    {"total_tokens": 2**63 - 1}, {"prompt_tokens": -1_000_000}, {"prompt_tokens": 10**23}, {"latency_ms": -1},
+    {"timestamp": "0001-01-01T00:00:00Z"}, {"timestamp": "2099-01-01T00:00:00Z"},
+    {"metadata_json": '{"reported_cost_usd":1e15}'}, {"metadata_json": '{"reported_cost_usd":1e999}'},
+    {"metadata_json": '{"web_search_requests":-5}'}, {"metadata_json": "[" * 2000 + "]" * 2000},
+    {"metadata_json": "{}" + " " * 5000}, {"model": "m" * 2000}, {"source_id": ""}, {"cost_usd": 1e300},
+])
+def test_ingest_refuses_values_out_of_bounds(client, change) -> None:
+    http, home = client
+    (home / "ingest_token").write_text("secret\n")
+    response = http.post("/api/events", json={"host": "laptop", "events": [EVENT | change]}, headers=AUTH)
+    assert response.status_code == 422
+    assert http.get("/api/hosts").json() == []
+    for path in ("stats", "series", "models", "highlights"):
+        assert http.get(f"/api/{path}").status_code == 200
+
+
+def test_ingest_refuses_nan_and_a_long_activity_name(client) -> None:
+    http, home = client
+    (home / "ingest_token").write_text("secret\n")
+    body = b'{"host": "laptop", "events": [{"source_id": "n", "cost_usd": NaN}]}'
+    assert http.post("/api/events", content=body, headers=AUTH).status_code == 422
+    activity = [{"source_id": "a1", "kind": "tool_call", "name": "x" * 5000}]
+    assert http.post("/api/events", json={"host": "laptop", "events": [], "activity": activity}, headers=AUTH).status_code == 422
+
+
+def test_ingest_refuses_the_name_of_this_machine_from_a_remote(client) -> None:
+    http, home = client
+    (home / "ingest_token").write_text("secret\n")
+    batch = {"host": "Main-Box", "events": [EVENT]}
+    assert http.post("/api/events", json=batch, headers=AUTH).status_code == 422
+
+    # A tool on this machine (for example model-benchmarks) posts straight to 127.0.0.1 with the machine's name.
+    local = TestClient(http.app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 40000))
+    proxied = local.post("/api/events", json=batch, headers=AUTH | {"X-Forwarded-For": "203.0.113.9"})
+    assert proxied.status_code == 422  # Tailscale Funnel adds this header
+    assert local.post("/api/events", json=batch, headers=AUTH).status_code == 200
+
+
+def test_ingest_stops_reading_a_chunked_body_at_the_limit(client) -> None:
+    import asyncio
+
+    http, home = client
+    (home / "ingest_token").write_text("secret\n")
+    pulled = 0
+
+    async def receive():
+        nonlocal pulled
+        pulled += 1
+        return {"type": "http.request", "body": b" " * (1 << 20), "more_body": pulled < 300}
+
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    headers = [(b"host", b"127.0.0.1:8765"), (b"authorization", b"Bearer secret"), (b"transfer-encoding", b"chunked")]
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+             "path": "/api/events", "raw_path": b"/api/events", "root_path": "", "query_string": b"",
+             "headers": headers, "client": ("127.0.0.1", 40000), "server": ("127.0.0.1", 8765)}
+    asyncio.run(http.app(scope, receive, send))
+    assert sent[0]["status"] == 413
+    assert pulled < 20  # about 8 MB, not 300 MB
+
+
+def test_ingest_token_and_settings_are_read_once(client, monkeypatch, tmp_path) -> None:
+    from pathlib import Path
+
+    import tokentracker.api.routes as routes
+
+    http, home = client
+    (home / "ingest_token").write_text("secret\n")
+    monkeypatch.setattr(routes, "get_settings", lambda: pytest.fail("the ingest route read the settings again"))
+    reads = []
+    real_read = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: reads.append(self) or real_read(self, *a, **k))
+    for _ in range(3):
+        assert http.post("/api/events", json={}, headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert len(reads) == 1
+
+    (home / "ingest_token").write_text("rotated-token\n")  # `tracker ingest-token --rotate`
+    assert http.post("/api/events", json={}, headers={"Authorization": "Bearer rotated-token"}).status_code == 422
+    assert len(reads) == 2
+    (home / "ingest_token").unlink()
+    assert http.post("/api/events", json={}, headers=AUTH).status_code == 404
+
+
+
+def test_the_wire_models_have_every_field_of_the_dataclasses() -> None:
+    from dataclasses import fields
+
+    from tokentracker.api.routes import WireActivity, WireEvent
+    from tokentracker.collector.models import ActivityEvent, UsageEvent
+
+    assert set(WireEvent.model_fields) == {field.name for field in fields(UsageEvent)}
+    assert set(WireActivity.model_fields) == {field.name for field in fields(ActivityEvent)}

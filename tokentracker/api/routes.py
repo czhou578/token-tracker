@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import hmac
+import json
 import os
-from typing import Any
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import AfterValidator, BaseModel, Field, StringConstraints, ValidationError
 from starlette.concurrency import run_in_threadpool
 
+from tokentracker.api.security import is_direct_local
 from tokentracker.collector.config import Settings, get_settings
 from tokentracker.collector.models import ActivityEvent, UsageEvent
 from tokentracker.collector.database import UsageDatabase
@@ -98,33 +102,149 @@ def hosts(database: UsageDatabase = Depends(get_database)) -> list[dict]:
 
 MAX_INGEST_BATCH = 1000
 MAX_INGEST_BYTES = 8 * 1024 * 1024  # a 500-event batch is about 0.3 MB
+# Bounds of a pushed field. They are far above real values, and they keep the SQL sums inside 64 bits.
+MAX_COUNT = 10**12
+MAX_COST_USD = 10_000.0
+MAX_TEXT = 1024
+MAX_METADATA = 4096
+EARLIEST = datetime(2020, 1, 1, tzinfo=timezone.utc)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _recent(value: datetime) -> datetime:
+    aware = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not EARLIEST <= aware <= _now() + timedelta(days=1):
+        raise ValueError("the timestamp must be from 2020-01-01 to one day after now")
+    return value
+
+
+def _in_range(value: object, top: float) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= top
+
+
+def _pricing_metadata(value: str) -> str:
+    """Accept a JSON object whose pricing keys hold sane numbers, because the pricing code trusts them."""
+    try:
+        data = json.loads(value)
+    except (ValueError, RecursionError):
+        raise ValueError("metadata_json must be a JSON object") from None
+    if not isinstance(data, dict):
+        raise ValueError("metadata_json must be a JSON object")
+    if "reported_cost_usd" in data and not _in_range(data["reported_cost_usd"], MAX_COST_USD):
+        raise ValueError(f"reported_cost_usd must be a number from 0 to {MAX_COST_USD:.0f}")
+    for key in ("cache_write_1h_tokens", "web_search_requests"):
+        if key in data and not (isinstance(data[key], int) and _in_range(data[key], MAX_COUNT)):
+            raise ValueError(f"{key} must be an integer from 0 to {MAX_COUNT}")
+    return value
+
+
+Count = Annotated[int, Field(ge=0, le=MAX_COUNT)]
+Text = Annotated[str, Field(max_length=MAX_TEXT)]
+SourceId = Annotated[str, Field(min_length=1, max_length=MAX_TEXT)]
+Timestamp = Annotated[datetime, AfterValidator(_recent)]
+Cost = Annotated[float, Field(ge=0, le=MAX_COST_USD, allow_inf_nan=False)]
+Metadata = Annotated[str, Field(max_length=MAX_METADATA), AfterValidator(_pricing_metadata)]
+
+
+class WireEvent(BaseModel):
+    """A pushed `UsageEvent`, with bounds on each field. The dataclass has none: the collector does not load pydantic."""
+
+    source_id: SourceId
+    timestamp: Timestamp = Field(default_factory=_now)
+    thread_id: Text | None = None
+    conversation_id: Text | None = None
+    project: Text | None = None
+    provider: Text = "claude"
+    host: Text | None = None
+    model: Text | None = None
+    prompt_tokens: Count = 0
+    completion_tokens: Count = 0
+    cache_read_tokens: Count = 0
+    cache_write_tokens: Count = 0
+    reasoning_tokens: Count = 0
+    total_tokens: Count = 0
+    latency_ms: Count | None = None
+    cost_usd: Cost | None = None
+    metadata_json: Metadata = "{}"
+
+
+class WireActivity(BaseModel):
+    """A pushed `ActivityEvent`, with bounds on each field."""
+
+    source_id: SourceId
+    kind: Text
+    timestamp: Timestamp = Field(default_factory=_now)
+    name: Text | None = None
+    thread_id: Text | None = None
+    project: Text | None = None
+    provider: Text = "claude"
+    host: Text | None = None
+    model: Text | None = None
 
 
 class IngestBatch(BaseModel):
-    host: str = Field(min_length=1, max_length=120)
-    events: list[UsageEvent] = Field(max_length=MAX_INGEST_BATCH)
-    activity: list[ActivityEvent] = Field(default_factory=list, max_length=MAX_INGEST_BATCH)
+    host: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    events: list[WireEvent] = Field(max_length=MAX_INGEST_BATCH)
+    activity: list[WireActivity] = Field(default_factory=list, max_length=MAX_INGEST_BATCH)
+
+
+class IngestToken:
+    """The shared secret that remote trackers must present. It is read again only when its file changes."""
+
+    def __init__(self, path: Path | None):
+        self.path = path
+        self._signature: tuple[int, int, int] | None = None
+        self._token: str | None = None
+
+    def get(self) -> str | None:
+        """Return the token, or None when ingest is off."""
+        token = os.environ.get("TOKEN_TRACKER_INGEST_TOKEN")
+        if token:
+            return token.strip() or None
+        try:
+            stat = self.path.stat() if self.path is not None else None
+        except OSError:
+            stat = None
+        signature = (stat.st_ino, stat.st_size, stat.st_mtime_ns) if stat else None
+        if signature != self._signature:
+            self._signature, self._token = signature, None
+            if signature is not None:
+                try:
+                    self._token = self.path.read_text(encoding="utf-8").strip() or None
+                except (OSError, ValueError):
+                    self._signature = None
+        return self._token
 
 
 def load_ingest_token(settings: Settings) -> str | None:
     """The shared secret remote trackers must present; None means ingest is off."""
-    token = os.environ.get("TOKEN_TRACKER_INGEST_TOKEN")
-    if token:
-        return token.strip() or None
-    path = settings.ingest_token_file
-    if path is None or not path.is_file():
-        return None
-    try:
-        return path.read_text(encoding="utf-8").strip() or None
-    except OSError:
-        return None
+    return IngestToken(settings.ingest_token_file).get()
 
 
 def authorized(authorization: str | None, token: str) -> bool:
     if not authorization:
         return False
     scheme, _, presented = authorization.partition(" ")
-    return scheme.lower() == "bearer" and hmac.compare_digest(presented.strip(), token)
+    # Bytes, not str: compare_digest refuses a str with non-ASCII characters.
+    return scheme.lower() == "bearer" and hmac.compare_digest(presented.strip().encode(), token.encode())
+
+
+async def read_body(request: Request) -> bytes:
+    """Read the request body, and stop with 413 as soon as it is larger than MAX_INGEST_BYTES."""
+    declared = request.headers.get("content-length")
+    if declared is not None and (not declared.isdigit() or int(declared) > MAX_INGEST_BYTES):
+        raise HTTPException(status_code=413, detail="batch too large")
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():  # a chunked body has no Content-Length
+        size += len(chunk)
+        if size > MAX_INGEST_BYTES:
+            raise HTTPException(status_code=413, detail="batch too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @router.post("/events")
@@ -135,28 +255,29 @@ async def ingest(request: Request) -> dict[str, int]:
     checked before the body is read or validated: an unauthenticated caller
     learns nothing about the request format.
     """
-    settings = get_settings()
-    token = load_ingest_token(settings)
+    settings = request.app.state.settings
+    token = request.app.state.ingest_token.get()
     if token is None:
         raise HTTPException(status_code=404, detail="Not Found")
     if not authorized(request.headers.get("authorization"), token):
         raise HTTPException(status_code=401, detail="bad or missing bearer token")
-    declared = request.headers.get("content-length")
-    if declared is not None and (not declared.isdigit() or int(declared) > MAX_INGEST_BYTES):
-        raise HTTPException(status_code=413, detail="batch too large")
-    body = await request.body()
-    if len(body) > MAX_INGEST_BYTES:
-        raise HTTPException(status_code=413, detail="batch too large")
+    body = await read_body(request)
     try:
         batch = IngestBatch.model_validate_json(body)
     except ValidationError as error:
-        raise HTTPException(status_code=422, detail=error.errors(include_url=False, include_input=False)) from None
+        detail = error.errors(include_url=False, include_context=False, include_input=False)
+        raise HTTPException(status_code=422, detail=detail) from None
     database = get_database(request)
+    # A remote machine must not pose as this one. A tool on this machine (not behind a proxy) may use its name.
+    if batch.host.casefold() == database.hostname.casefold() and not is_direct_local(request.client, request.headers):
+        raise HTTPException(status_code=422, detail="the host label is the name of this machine")
+    events = [UsageEvent(**event.model_dump()) for event in batch.events]
+    activity_rows = [ActivityEvent(**row.model_dump()) for row in batch.activity]
     # Priced here with this machine's rates: the collector reprices stored rows
     # only when the rates change, so it would never correct a sender's prices.
     pricing = Pricing.load(settings.pricing_file)
-    accepted = await run_in_threadpool(database.ingest_events, batch.host, pricing.price_events(batch.events))
-    activity = await run_in_threadpool(database.ingest_activity, batch.host, batch.activity)
+    accepted = await run_in_threadpool(database.ingest_events, batch.host, pricing.price_events(events))
+    activity = await run_in_threadpool(database.ingest_activity, batch.host, activity_rows)
     # A sender marks its activity rows as sent only when the reply has "activity":
     # a tracker from before activity collection ignores the field and does not confirm it.
     return {"accepted": accepted, "received": len(batch.events), "activity": activity}

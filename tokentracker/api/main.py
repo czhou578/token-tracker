@@ -7,7 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from tokentracker.api.routes import router
+from tokentracker.api.routes import IngestToken, router
 from tokentracker.collector.config import get_settings
 from tokentracker.collector.database import UsageDatabase
 from tokentracker.collector.memory import release_memory
@@ -18,6 +18,9 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Token Tracker", version="0.1.0")
     # One handle for every request: creating it runs the schema setup and migrations.
     app.state.database = UsageDatabase(settings.db_path, hostname=settings.hostname)
+    # Read once, so a rejected ingest request reads no file.
+    app.state.settings = settings
+    app.state.ingest_token = IngestToken(settings.ingest_token_file)
     app.include_router(router, prefix="/api")
 
     static_dir = files("tokentracker.dashboard") / "static"
