@@ -278,6 +278,14 @@ after being offline.
    Funnel works even when the laptop is on a different tailnet, because the laptop only makes an outbound
    HTTPS request.
 
+   The server answers only to the host names of this machine, so a web page on another site cannot read it
+   (DNS rebinding). These names are `127.0.0.1`, `localhost`, `::1`, and the Tailscale DNS name. The server
+   reads that name once at start, from `tailscale status --json`. When Tailscale is not ready at start, the
+   server looks again, at most once a minute, until it finds the name. Add other names, separated by commas, in
+   `TOKEN_TRACKER_ALLOWED_HOSTS` (for example a LAN name when `TOKEN_TRACKER_HOST` is `0.0.0.0`). Restart the
+   dashboard service after a change of the Tailscale name. Each response has security headers (a
+   Content-Security-Policy, `X-Frame-Options: DENY`). The API documentation pages (`/docs`) are off.
+
 ### Phone
 
 With Tailscale on the phone, the dashboard is at `https://<machine>.<tailnet>.ts.net:8443`. In Safari, use
