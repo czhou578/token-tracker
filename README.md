@@ -228,6 +228,17 @@ each label in the "Providers" panel, and `/api/providers` gives the same rows. T
 For example, [model-benchmarks](https://github.com/czhou578/model-benchmarks) pushes one event for each model turn
 of its agent benchmark, with `provider = "agent-eval"`.
 
+The endpoint refuses a whole batch (HTTP 422) when one field is out of range:
+
+- Each token count, `latency_ms`, `cache_write_1h_tokens` and `web_search_requests` is an integer from 0 to 10^12.
+- `cost_usd` and `reported_cost_usd` are finite numbers from 0 to 10,000.
+- A timestamp is from 2020-01-01 to one day after now.
+- A text field has at most 1,024 characters, `host` at most 120, and `metadata_json` at most 4,096.
+- The `host` label is not the name of the main tracker. Only a tool on the same machine may use that name. It must
+  post straight to `127.0.0.1`, not through a proxy such as Tailscale Funnel.
+
+The endpoint stops reading a body at 8 MB and answers 413.
+
 ## Second machine
 
 Every event carries the name of the machine it came from, and the dashboard gets a machine selector when
