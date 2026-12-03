@@ -345,6 +345,10 @@ class UsageDatabase:
         with self.connect() as connection:
             connection.executemany("UPDATE activity_events SET synced = 1 WHERE id = ?", [(i,) for i in ids])
 
+    def max_event_id(self) -> int:
+        with self.connect() as connection:
+            return connection.execute("SELECT COALESCE(MAX(id), 0) FROM usage_events").fetchone()[0]
+
     def mark_forwarded(self, ids: Iterable[int]) -> None:
         ids = list(ids)
         if not ids:

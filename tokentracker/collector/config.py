@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -62,6 +63,26 @@ class Settings:
 
 
 CONFIG_KEYS = ("host_label", "remote_url", "remote_token", "project_labels", "project_salt")
+LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
+
+
+def remote_url_allowed(url: str) -> bool:
+    """True for an https URL, and for an http URL to this machine (for tests). http sends the token in clear."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return False
+    return bool(host) and (parts.scheme == "https" or (parts.scheme == "http" and host in LOOPBACK_NAMES))
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write a secret file that only its owner can read, from the first byte."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)  # os.open keeps the mode of a file that exists
+        handle.write(text)
 
 
 def load_config(data_dir: Path) -> dict[str, Any]:
@@ -84,11 +105,7 @@ def save_config(data_dir: Path, **updates: Any) -> Path:
         else:
             data[key] = value
     path = data_dir / "config.json"
-    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
+    write_private(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
     return path
 
 
@@ -104,6 +121,8 @@ def get_settings() -> Settings:
     poll_seconds = float(os.environ.get("TOKEN_TRACKER_POLL_SECONDS", "2"))
     config = load_config(data_dir)
     remote_url = os.environ.get("TOKEN_TRACKER_REMOTE_URL") or config.get("remote_url") or None
+    if remote_url and not remote_url_allowed(remote_url):
+        remote_url = None  # `tracker status` reports it
     return Settings(
         hostname=os.environ.get("TOKEN_TRACKER_HOSTNAME") or config.get("host_label") or socket.gethostname(),
         config_file=data_dir / "config.json",
