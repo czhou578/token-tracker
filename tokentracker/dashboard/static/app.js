@@ -224,7 +224,9 @@ function renderSeries(series) {
     bar.style.height = tokens ? `${Math.max(2, (tokens / max) * 100)}%` : "2px";
     bar.title = `${periodTitle(row.period, unit)}: ${fmt.format(row.total_tokens || 0)} tokens, ${money(row.cost_usd)}, ${fmt.format(row.requests || 0)} requests`;
     if (index % step === 0) {
-      bar.innerHTML = `<span>${periodLabel(row.period, unit)}</span>`;
+      const label = document.createElement("span");
+      label.textContent = periodLabel(row.period, unit);
+      bar.appendChild(label);
     }
     ids.dailyChart.appendChild(bar);
   });
@@ -244,10 +246,12 @@ function renderBars(target, rows, labelKey) {
     item.innerHTML = `
       <div>
         <div class="label">${escapeHtml(row[labelKey] || "unknown")}</div>
-        <div class="track"><div class="fill" style="width:${pct}%"></div></div>
+        <div class="track"><div class="fill"></div></div>
       </div>
       <strong title="${fmt.format(row.total_tokens || 0)} tokens">${count(row.total_tokens)}<small>${row.cost_usd == null ? "unpriced" : money(row.cost_usd)}</small></strong>
     `;
+    // Set through the DOM: the Content-Security-Policy blocks a style attribute in HTML text.
+    item.querySelector(".fill").style.width = `${pct}%`;
     target.appendChild(item);
   });
 }

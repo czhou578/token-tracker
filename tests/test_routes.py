@@ -33,8 +33,12 @@ from fastapi.testclient import TestClient
 
 @pytest.fixture
 def client(monkeypatch, tmp_path):
+    import tokentracker.api.security as security
+
     monkeypatch.setenv("TOKEN_TRACKER_HOME", str(tmp_path))
     monkeypatch.setenv("TOKEN_TRACKER_HOSTNAME", "main-box")
+    monkeypatch.setenv("TOKEN_TRACKER_ALLOWED_HOSTS", "testserver")  # the Host of TestClient
+    monkeypatch.setattr(security, "tailscale_dns_name", lambda: "spark.example.ts.net")
     monkeypatch.delenv("TOKEN_TRACKER_INGEST_TOKEN", raising=False)
     from tokentracker.api.main import create_app
 
@@ -299,6 +303,54 @@ def test_ingest_token_and_settings_are_read_once(client, monkeypatch, tmp_path) 
     (home / "ingest_token").unlink()
     assert http.post("/api/events", json={}, headers=AUTH).status_code == 404
 
+
+@pytest.mark.parametrize("host, status", [
+    ("evil.example", 400), ("evil.example:8765", 400), ("127.0.0.1.evil.example", 400), ("", 400),
+    ("127.0.0.1:8765", 200), ("localhost", 200), ("[::1]:8765", 200), ("spark.example.ts.net", 200),
+    ("spark.example.ts.net:8443", 200), ("SPARK.example.ts.net.", 200),
+])
+def test_a_request_with_a_foreign_host_is_refused(client, host, status) -> None:
+    http, _ = client
+    for path in ("/api/threads", "/api/settings", "/"):
+        assert http.get(path, headers={"Host": host}).status_code == status
+
+
+def test_allowed_hosts_come_from_tailscale_and_the_environment(monkeypatch) -> None:
+    import tokentracker.api.security as security
+
+    monkeypatch.setenv("TOKEN_TRACKER_ALLOWED_HOSTS", " box.lan , 192.0.2.7 ")
+    assert security.allowed_hosts("0.0.0.0", None) == {"127.0.0.1", "localhost", "::1", "box.lan", "192.0.2.7"}
+    assert "spark.example.ts.net" in security.allowed_hosts("127.0.0.1", "spark.example.ts.net")
+
+
+def test_a_tailscale_name_that_comes_after_the_start_is_found(monkeypatch) -> None:
+    import asyncio
+
+    import tokentracker.api.security as security
+
+    names = iter([None, "spark.example.ts.net"])  # tailscaled is not ready yet at the start
+    monkeypatch.setattr(security, "tailscale_dns_name", lambda: next(names))
+    check = security.HostCheck(app=None, bind_host="127.0.0.1")
+    assert not asyncio.run(check.is_allowed("spark.example.ts.net"))  # no second look inside the minute
+    check._retry_at = 0.0
+    assert asyncio.run(check.is_allowed("spark.example.ts.net"))
+    assert not asyncio.run(check.is_allowed("evil.example"))  # the name is known now: no third look
+
+
+def test_responses_have_security_headers_and_no_api_docs(client) -> None:
+    http, _ = client
+    for path in ("/", "/assets/app.js", "/api/stats"):
+        headers = http.get(path).headers
+        assert headers["x-content-type-options"] == "nosniff" and headers["x-frame-options"] == "DENY"
+        assert headers["referrer-policy"] == "no-referrer"
+        assert "default-src 'self'" in headers["content-security-policy"]
+        assert "frame-ancestors 'none'" in headers["content-security-policy"]
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert http.get(path).status_code == 404
+    # The policy allows no inline script or style, so the dashboard must have none.
+    page, script = http.get("/").text, http.get("/assets/app.js").text
+    assert "<script>" not in page and "style=" not in page and "style=" not in script
+    assert "innerHTML = `<span>${periodLabel" not in script
 
 
 def test_the_wire_models_have_every_field_of_the_dataclasses() -> None:

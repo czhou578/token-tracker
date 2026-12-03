@@ -8,6 +8,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from tokentracker.api.routes import IngestToken, router
+from tokentracker.api.security import HostCheck
 from tokentracker.collector.config import get_settings
 from tokentracker.collector.database import UsageDatabase
 from tokentracker.collector.memory import release_memory
@@ -15,7 +16,8 @@ from tokentracker.collector.memory import release_memory
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    app = FastAPI(title="Token Tracker", version="0.1.0")
+    # No /docs, /redoc or /openapi.json: the ingest path is public through Tailscale Funnel.
+    app = FastAPI(title="Token Tracker", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
     # One handle for every request: creating it runs the schema setup and migrations.
     app.state.database = UsageDatabase(settings.db_path, hostname=settings.hostname)
     # Read once, so a rejected ingest request reads no file.
@@ -53,6 +55,8 @@ def create_app() -> FastAPI:
     def index() -> FileResponse:
         return FileResponse(str(static_dir / "index.html"))
 
+    # Added last, so it runs first: a request with a foreign Host reaches nothing else.
+    app.add_middleware(HostCheck, bind_host=settings.host)
     return app
 
 
